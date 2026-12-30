@@ -9,6 +9,30 @@ const esc = (s = '') =>
 
 const SITE = 'https://www.everboxitalia.com';
 
+// Confirmation mail to the customer. Off: bots used it to mail strangers. Turn on only together with a captcha.
+const SEND_AUTO_REPLY = false;
+
+// Max length per field
+const LIMITS = { nome: 60, cognome: 60, email: 254, telefono: 30, modello: 80, messaggio: 3000 };
+
+const CYRILLIC = /\p{Script=Cyrillic}/u;
+const ADDRESS = /[^\s@]+@[a-z0-9.-]+\.[a-z]{2,}(?![\/\w])/gi;
+// Full URLs, www., and bare domains. Endings that are also words (io, me, su…) count only when a path
+// follows, so a missing space after a full stop ("in giardino.Io vorrei") still passes.
+const LINK = new RegExp([
+  '[a-z]:\\/\\/',
+  'www\\.',
+  "[a-z0-9-]\\.(?:com|net|org|it|eu|ru|de|fr|ch|uk|biz|xyz|shop|site|store|google)(?![\\p{L}\\p{N}'’])",
+  '[a-z0-9-]\\.(?:io|me|su|info|top|online|link|click|live|pro|app|gl|ly|gg|to|cc|co|la)\\/\\S',
+].join('|'), 'iu');
+
+const isSpam = f =>
+  Object.keys(LIMITS).some(k => f[k].length > LIMITS[k] || CYRILLIC.test(f[k])) ||
+  // An email address written in the message is not a link
+  ['nome', 'cognome', 'telefono', 'modello', 'messaggio'].some(k => LINK.test(f[k].replace(ADDRESS, ' ')));
+
+const REFUSED = '<p>Non è stato possibile inviare la richiesta. Scrivici su WhatsApp: <a href="https://wa.me/393286191755">+39 328 619 1755</a>.</p>';
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).send('Method not allowed');
 
@@ -18,12 +42,16 @@ export default async function handler(req, res) {
   // Honeypot: bots fill this hidden field → pretend success
   if (b.website) return res.redirect(303, `${SITE}/?success=true#contatti`);
 
-  const nome = (b.nome || '').trim();
-  const cognome = (b.cognome || '').trim();
-  const email = (b.email || '').trim();
+  const f = Object.fromEntries(Object.keys(LIMITS).map(k => [k, String(b[k] || '').trim()]));
+  const nome = f.nome.replace(/\s+/g, ' ');
+  const cognome = f.cognome.replace(/\s+/g, ' ');
+  const email = f.email;
   if (!nome || !cognome || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
     return res.status(400).send('Dati non validi');
   }
+
+  // Spam signs → no mail at all; a real customer is pointed to WhatsApp
+  if (isSpam(f)) return res.status(400).send(REFUSED);
 
   const key = process.env.RESEND_API_KEY;
   if (!key) return res.status(500).send('Server non configurato');
@@ -34,9 +62,9 @@ export default async function handler(req, res) {
   const rows = [
     ['Nome', `${nome} ${cognome}`],
     ['Email', email],
-    ['Telefono', b.telefono],
-    ['Modello', b.modello],
-    ['Messaggio', b.messaggio],
+    ['Telefono', f.telefono],
+    ['Modello', f.modello],
+    ['Messaggio', f.messaggio],
   ].filter(r => r[1]);
 
   const html = `<h2>🏠 Nuova richiesta Everbox Italia</h2><table cellpadding="6">` +
@@ -62,11 +90,13 @@ export default async function handler(req, res) {
     }
 
     // 2) Auto-reply to the customer (best effort)
-    await send({
-      from, to: [email], reply_to: to[0],
-      subject: 'Everbox Italia – abbiamo ricevuto la tua richiesta',
-      html: `<p>Ciao ${esc(nome)},</p><p>grazie per averci contattato! Abbiamo ricevuto la tua richiesta e ti risponderemo al più presto.</p><p>Se preferisci, scrivici su WhatsApp: <a href="https://wa.me/393286191755">+39 328 619 1755</a>.</p><p>— Il team Everbox Italia</p>`,
-    }).catch(() => {});
+    if (SEND_AUTO_REPLY) {
+      await send({
+        from, to: [email], reply_to: to[0],
+        subject: 'Everbox Italia – abbiamo ricevuto la tua richiesta',
+        html: `<p>Ciao ${esc(nome)},</p><p>grazie per averci contattato! Abbiamo ricevuto la tua richiesta e ti risponderemo al più presto.</p><p>Se preferisci, scrivici su WhatsApp: <a href="https://wa.me/393286191755">+39 328 619 1755</a>.</p><p>— Il team Everbox Italia</p>`,
+      }).catch(() => {});
+    }
   } catch (e) {
     console.error(e);
     return res.status(502).send('Errore di rete');
